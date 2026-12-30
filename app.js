@@ -1,6 +1,6 @@
 /* みらいのわたし — はるか用。記録はこのスマホの中だけ（localStorage） */
 'use strict';
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.2.0';
 const KEY = 'mirai_v1'; // 変えると記録が消えるので変えない
 const PER_DAY = 10;
 
@@ -11,6 +11,7 @@ function load() {
   s.days = s.days || {};
   s.aff = s.aff || window.DEFAULT_AFF.slice();
   s.goals = s.goals || window.DEFAULT_GOALS.slice();
+  if (s.goalsVer !== window.GOALS_VER) { s.goals = window.DEFAULT_GOALS.slice(); s.goalsVer = window.GOALS_VER; }
   s.habits = s.habits || window.DEFAULT_HABITS.slice();
   s.help = s.help || window.DEFAULT_HELP.slice();
   s.alone = s.alone || window.DEFAULT_ALONE.slice();
@@ -46,20 +47,21 @@ function todaySet() {
 }
 
 /* ---------- 読み上げ ---------- */
-let voice = null;
-function pickVoice() {
-  const vs = speechSynthesis.getVoices().filter(v => /^ja/i.test(v.lang));
-  voice = vs.find(v => /Kyoko|O-ren|Otoya|Hattori/i.test(v.name)) || vs[0] || null;
-}
-if ('speechSynthesis' in window) { pickVoice(); speechSynthesis.onvoiceschanged = pickVoice; }
+// iPhone は「声を指定する」「止めてすぐ話す」と無音になることがあるので、言葉（日本語）だけ指定する
+let speakTimer = null;
 function speak(text, onend) {
   if (!('speechSynthesis' in window)) { alert('このスマホでは読み上げが使えません'); return; }
-  speechSynthesis.cancel();
+  const ss = window.speechSynthesis;
   const u = new SpeechSynthesisUtterance(text.replace(/[「」]/g, ''));
-  u.lang = 'ja-JP'; if (voice) u.voice = voice;
-  u.rate = S.rate; u.pitch = 1;
-  u.onend = () => onend && onend();
-  speechSynthesis.speak(u);
+  u.lang = 'ja-JP';
+  u.rate = S.rate; u.pitch = 1; u.volume = 1;
+  let ended = false;
+  const done = () => { if (ended) return; ended = true; onend && onend(); };
+  u.onend = done;
+  u.onerror = e => { if (e.error !== 'interrupted' && e.error !== 'canceled') done(); };
+  clearTimeout(speakTimer);
+  if (ss.speaking || ss.pending) { ss.cancel(); speakTimer = setTimeout(() => ss.speak(u), 250); }
+  else { ss.resume(); ss.speak(u); }
 }
 function stopSpeak() { if ('speechSynthesis' in window) speechSynthesis.cancel(); }
 
@@ -80,7 +82,16 @@ function render() {
   const f = { asa: vAsa, kotoba: vKotoba, kimochi: vKimochi, yoru: vYoru, kiroku: vKiroku }[tab];
   $('#app').innerHTML = f();
   window.scrollTo(0, 0);
+  fitPages();
 }
+// 1枚のスライドに全部が入るよう、文字の大きさを自動で小さくする
+function fitPages() {
+  document.querySelectorAll('.page').forEach(p => {
+    let fs = 18; p.style.setProperty('--fs', fs + 'px');
+    while (p.scrollHeight > p.clientHeight + 1 && fs > 12) { fs -= 0.5; p.style.setProperty('--fs', fs + 'px'); }
+  });
+}
+window.addEventListener('resize', () => fitPages());
 
 /* ---------- 朝 ---------- */
 const QUESTIONS = [
@@ -97,6 +108,7 @@ function vAsa() {
   const done = S.habits.filter((_, i) => d.habits && d.habits[i]).length;
   return `
   <header class="top"><div class="date">${jp(t)}</div><h1>おはよう、はるか🌸</h1></header>
+  <button class="btn note-btn" data-act="openSlides">📖 わたしのノートをひらく<small>目標3ページ・アファメーション</small></button>
   <button class="big-sun ${d.morning ? 'done' : ''}" data-act="sun">
     ${d.morning ? '✨ 今日もいいことが<br>たくさん起こる！ ✨' : '☀️ タップして言う<br><b>「今日もいいことが<br>たくさん起こる！」</b>'}
   </button>
@@ -120,6 +132,7 @@ function vAsa() {
 
 /* ---------- ことば ---------- */
 function vKotoba() {
+  if (sub === 'slides') return vSlides();
   if (sub === 'goals') return vGoals();
   const set = todaySet(), d = day(today());
   if (cardIdx >= set.length) cardIdx = set.length - 1;
@@ -127,7 +140,7 @@ function vKotoba() {
   const seen = d.affSeen || 0;
   return `
   <header class="top"><h1>今日の10個のことば</h1>
-    <div class="seg"><button class="on">1つずつ</button><button data-act="goals">目標をながめる</button></div></header>
+    <div class="seg"><button data-act="slides">スライド</button><button class="on">今日の10個</button><button data-act="goals">目標</button></div></header>
   <div class="aff-card" data-act="next">
     <div class="aff-no">${cardIdx + 1} / ${set.length}　<small>（${n + 1}番）</small></div>
     <p class="aff-text">${esc(S.aff[n])}</p>
@@ -148,6 +161,36 @@ function vKotoba() {
     <button class="btn soft" data-act="sleep" data-mode="goals">目標を聞く</button>
   </section>`;
 }
+/* ノートのスライド：目標3ページ → アファメーション */
+function slidePages() {
+  const groups = []; let cur = null;
+  S.goals.forEach(g => {
+    if (g.startsWith("##")) { cur = { title: g.replace(/^#+\s*/, ""), items: [] }; groups.push(cur); }
+    else { if (!cur) { cur = { title: "目標", items: [] }; groups.push(cur); } cur.items.push({ t: g }); }
+  });
+  const pages = [], MAXG = 12, MARK = ["①", "②", "③", "④"];
+  groups.forEach((g, gi) => {
+    const parts = Math.max(1, Math.ceil(g.items.length / MAXG)), size = Math.ceil(g.items.length / parts);
+    for (let k = 0; k < parts; k++) pages.push({ kind: "goal", title: g.title + (/♡/.test(g.title) ? "" : " ♡") + (parts > 1 ? " " + MARK[k] : ""), label: (gi + 1) + "枚目" + (parts > 1 ? MARK[k] : ""), items: g.items.slice(k * size, (k + 1) * size) });
+  });
+  const per = 7;
+  for (let i = 0; i < S.aff.length; i += per) pages.push({ kind: "aff", title: "アファメーション " + (i + 1) + "〜" + Math.min(i + per, S.aff.length), label: "言葉" + (i + 1) + "〜", items: S.aff.slice(i, i + per).map((t, j) => ({ t, n: i + j + 1 })) });
+  return pages;
+}
+const SEG_SLIDES = "<div class=\"seg\"><button class=\"on\">スライド</button><button data-act=\"cards\">今日の10個</button><button data-act=\"goals\">目標</button></div>";
+function vSlides() {
+  const pages = slidePages();
+  return `
+  <header class="top slim">${SEG_SLIDES}
+    <div class="jump">${pages.map((p, i) => `<button data-act="jump" data-i="${i}">${p.label}</button>`).join('')}</div></header>
+  <div class="slides" id="slides">${pages.map((p, i) => `
+    <article class="page ${p.kind}">
+      <div class="pno">${i + 1} / ${pages.length}</div>
+      <h2>${esc(p.title)}</h2>
+      <ul>${p.items.map(x => `<li>${x.n ? `<b>${x.n}</b>` : '・'}<span>${esc(x.t)}</span></li>`).join('')}</ul>
+    </article>`).join('')}</div>
+  <p class="note center">← 指で横にすべらせて、めくれます →</p>`;
+}
 function vGoals() {
   let html = '', open = false;
   S.goals.forEach(g => {
@@ -157,7 +200,7 @@ function vGoals() {
   if (open) html += '</ul>';
   return `
   <header class="top"><h1>眺めながらニタニタする♡</h1>
-    <div class="seg"><button data-act="cards">1つずつ</button><button class="on">目標をながめる</button></div></header>
+    <div class="seg"><button data-act="slides">スライド</button><button data-act="cards">今日の10個</button><button class="on">目標</button></div></header>
   <section class="card goalsbox">${html}</section>
   <button class="btn soft" data-act="sleep" data-mode="goals">🔊 目標を聞く</button>`;
 }
@@ -199,6 +242,7 @@ const FEELS = {
   'うれしい': ['その気持ち、ちゃんと味わってね。', 'いいことは、まだまだたくさん起こる。']
 };
 function vKimochi() {
+  if (sub === "bal") return vBalance();
   const msg = feel ? FEELS[feel] : null;
   const tip = feel ? (['疲れた', '寂しい', 'イライラ'].includes(feel) ? S.alone[hash(today() + feel) % S.alone.length] : null) : null;
   return `
@@ -208,6 +252,7 @@ function vKimochi() {
     ${tip ? `<p class="tip">💡 ひとり時間に：${esc(tip)}</p>` : ''}
     ${feel === 'うれしい' ? '<button class="btn soft" data-act="toGood">🌙 今日の良かったことに書く</button>' : ''}
     <button class="btn soft" data-act="say" data-text="${esc(msg.join('。'))}">🔊 読み上げる</button></section>` : ''}
+  <button class="btn main" data-act="balOpen">⚖️ 男性性・女性性バランスチェック</button>
   <section class="card mayou">
     <h2>迷った時は</h2>
     <p class="q">それは、望む未来に近づく？</p>
@@ -219,9 +264,83 @@ function vKimochi() {
   </section>
   <section class="card">
     <h2>「助けて」と言っていい</h2>
-    <ul class="plain">${S.help.map(a => `<li>${esc(a)}</li>`).join('')}</ul>
+    <p class="note">押すと、頼み方と、そのまま送れる文が出ます。</p>
+    ${S.help.map((a, i) => helpItem(a, i)).join('')}
     <p class="note">頼るのも、自分を大事にすること。</p>
   </section>`;
+}
+
+
+/* ---------- 男性性・女性性のバランスチェック（はるか式：1〜8＝男性性／9〜14＝女性性） ---------- */
+const BAL_ITEMS = [
+  "たくさん自分を褒めている", "食べたいものを食べている", "食べたくないものは食べない", "行きたい時にトイレに行く",
+  "食べたいコンビニスイーツを全部買う", "やる気が起きない時は休憩する", "今日やるべき分が終わらなくても、眠かったら寝る",
+  "1日何もしない、ぼーっとした日を（意識的に）作る",
+  "ずっと見たかった映画を、1人で見に行く", "気になっていたカフェで、好きな本を読む", "今日の目標を決めて、実行してみる",
+  "携帯を触らず、1人で楽しく過ごす", "夜寝る前に、今日できたことを書き出す", "深呼吸をして、落ち着く癖をつけている"
+];
+const MALE_N = 8;
+function balResult(c) {
+  const m = BAL_ITEMS.slice(0, MALE_N).filter((_, i) => c[i]).length;
+  const f = BAL_ITEMS.slice(MALE_N).filter((_, i) => c[i + MALE_N]).length;
+  const mr = m / MALE_N, fr = f / (BAL_ITEMS.length - MALE_N), diff = mr - fr;
+  let type, title, text;
+  if (Math.abs(diff) < 0.25) { type = "ok"; title = "バランス、ばっちりです🌸"; text = "男性性と女性性のバランスがとれています。この調子で、自分に無償の愛をあげ続けてくださいね。"; }
+  else if (diff > 0) { type = "male"; title = "今は「男性性」が優位です"; text = "最初は「よっしゃやるぞ」となっても、途中で疲れて「あれ？なんのためにやってたんだっけ？」となりやすい状態です。9番から下の、できていないことを徹底してやってみてください👍"; }
+  else { type = "female"; title = "今は「女性性」が優位です"; text = "自分をゆるめることは、とても上手にできています。ここに「やると決めたことをやる」力が加わると、もっと前に進めます。1〜8番の、できていないことをやってみてください👍"; }
+  const todo = BAL_ITEMS.map((t, i) => ({ t, i })).filter(x => !c[x.i] && (type === "female" ? x.i < MALE_N : x.i >= MALE_N));
+  return { m, f, mr, fr, type, title, text, todo };
+}
+function vBalance() {
+  const d = day(today()); d.bal = d.bal || {};
+  const c = d.bal, r = balResult(c);
+  const last = Object.keys(S.days).sort().reverse().find(k => k !== today() && S.days[k].balDone);
+  return `
+  <header class="top"><button class="back" data-act="feelback">◀ 気持ちにもどる</button>
+    <h1>男性性・女性性バランスチェック</h1>
+    <p class="note">できていることを、タップしてください。</p></header>
+  <section class="card">
+    ${BAL_ITEMS.map((t, i) => `<button class="chk ${c[i] ? "on" : ""}" data-act="bal" data-i="${i}"><span class="box">${c[i] ? "✔" : ""}</span>${i + 1}. ${esc(t)}</button>`).join("")}
+  </section>
+  <button class="btn main" data-act="balShow">結果を見る</button>
+  ${d.balDone ? `<section class="card msg" id="balres">
+    <p>${r.title}</p>
+    <div class="bars"><div><span>男性性</span><i style="width:${Math.round(r.mr * 100)}%"></i><b>${r.m}/${MALE_N}</b></div>
+      <div><span>女性性</span><i class="f" style="width:${Math.round(r.fr * 100)}%"></i><b>${r.f}/${BAL_ITEMS.length - MALE_N}</b></div></div>
+    <p class="tip">${esc(r.text)}</p>
+    ${r.todo.length ? `<h2>まずはここから</h2><ul class="plain">${r.todo.map(x => `<li>${x.i + 1}. ${esc(x.t)}</li>`).join("")}</ul>` : ""}
+  </section>` : ""}
+  ${last ? `<p class="note center">前回（${jp(last)}）：${balResult(S.days[last].bal || {}).title}</p>` : ""}`;
+}
+
+/* ---------- 「助けて」の頼み方 ---------- */
+let helpOpen = null;
+const HELP_TIPS = [
+  'ぜんぶ自分でやらなくていい。ママが元気でいることが、家族のいちばんの幸せ。',
+  '「何を」「どのくらい」をはっきり言うと、相手も手伝いやすい（例：30分だけ、お風呂の間だけ）。',
+  'してもらえたら「ありがとう、助かった！」と伝える。次も頼みやすくなります。'
+];
+function helpInfo(name) {
+  if (/夫|だんな|旦那/.test(name)) return { lines: ['今日ちょっと疲れてて、30分だけ子どもたちを見てもらえる？', 'お風呂の間だけ、子どもたちをお願いしてもいい？', '話を聞いてほしいだけなんだけど、5分だけいい？', '今日の夜ごはん、簡単なものにしてもいいかな？'] };
+  if (/ママ|パパ|母|父/.test(name)) return { lines: ['今週どこかで、子どもたちを2時間くらい見てもらえないかな？', '最近ちょっとバタバタで疲れてて…ごはんを食べに行ってもいい？', '少しだけ話を聞いてほしいな。今度電話してもいい？'] };
+  if (/ファミリーサポート|ファミサポ/.test(name)) return {
+    about: 'ファミリーサポートは、市や区がやっている「子育ての助け合い」のしくみです。登録しておくと、地域の方に子どもの送り迎えや、少しの時間の預かりをお願いできます（1時間あたり数百円〜千円くらいのところが多いです）。',
+    steps: ['お住まいの市・区の「ファミリーサポートセンター」を調べる', '電話かホームページで、説明会・登録の日を聞く', '登録して、担当の方と顔合わせをする', '預けたい日が決まったら、センターに連絡して予約'],
+    search: 'ファミリーサポートセンター 登録 方法',
+    lines: ['ファミリーサポートの登録をしたいのですが、説明会や手続きの日を教えてください。'] };
+  return { lines: ['ちょっと話を聞いてほしいことがあって…今度少し時間もらえる？', '最近ちょっといっぱいいっぱいで。少しだけ手伝ってもらえると、すごく助かります。'] };
+}
+function helpItem(name, i) {
+  const open = helpOpen === name, h = helpInfo(name);
+  return `<div class="help" id="help-${i}"><button class="help-name ${open ? 'on' : ''}" data-act="helpOpen" data-k="${esc(name)}" data-i="${i}">${esc(name)}<span>${open ? '▲' : '頼み方を見る ▼'}</span></button>
+  ${open ? `<div class="help-body">
+    ${h.about ? `<p>${esc(h.about)}</p>` : ''}
+    ${h.steps ? `<h3>はじめ方</h3><ol>${h.steps.map(x => `<li>${esc(x)}</li>`).join('')}</ol>` : ''}
+    ${h.search ? `<a class="btn soft" href="https://www.google.com/search?q=${encodeURIComponent(h.search)}" target="_blank" rel="noopener">🔍 調べる（市や区の名前を足すと早いです）</a>` : ''}
+    <h3>そのまま送れる言葉</h3>
+    ${h.lines.map(l => `<div class="say"><p>「${esc(l)}」</p><div class="row"><button class="btn soft" data-act="copy" data-text="${esc(l)}">コピー</button><a class="btn soft" href="https://line.me/R/share?text=${encodeURIComponent(l)}">LINEで送る</a></div></div>`).join('')}
+    <h3>頼むときのコツ</h3><ul class="plain">${HELP_TIPS.map(x => `<li>${esc(x)}</li>`).join('')}</ul>
+  </div>` : ''}</div>`;
 }
 
 /* ---------- 夜 ---------- */
@@ -309,9 +428,18 @@ document.addEventListener('click', e => {
     save(); stopSpeak(); render();
   }
   else if (a === 'goals') { sub = 'goals'; render(); }
+  else if (a === 'slides') { sub = 'slides'; render(); }
+  else if (a === 'openSlides') { tab = 'kotoba'; sub = 'slides'; render(); }
+  else if (a === 'jump') { const el = document.getElementById('slides'); if (el) el.scrollTo({ left: el.clientWidth * Number(b.dataset.i), behavior: 'smooth' }); }
+  else if (a === 'helpOpen') { helpOpen = helpOpen === b.dataset.k ? null : b.dataset.k; render(); const el = document.getElementById('help-' + b.dataset.i); if (el) el.scrollIntoView({ block: 'center' }); }
+  else if (a === 'copy') { const tx = b.dataset.text; (navigator.clipboard ? navigator.clipboard.writeText(tx) : Promise.reject()).then(() => { b.textContent = '✔ コピーしました'; }).catch(() => prompt('この文をコピーしてください', tx)); }
   else if (a === 'cards') { sub = ''; render(); }
   else if (a === 'sleep') { startSleep(b.dataset.mode); }
   else if (a === 'wake') { stopSleep(); }
+  else if (a === 'balOpen') { sub = 'bal'; render(); }
+  else if (a === 'feelback') { sub = ''; render(); }
+  else if (a === 'bal') { const d = day(t); d.bal = d.bal || {}; d.bal[b.dataset.i] = !d.bal[b.dataset.i]; save(); const y = window.scrollY; render(); window.scrollTo(0, y); }
+  else if (a === 'balShow') { day(t).balDone = true; save(); render(); const el = document.getElementById('balres'); if (el) el.scrollIntoView({ behavior: 'smooth' }); }
   else if (a === 'feel') { feel = b.dataset.k; render(); }
   else if (a === 'toGood') { tab = 'yoru'; feel = null; render(); }
   else if (a === 'night') { nightDate = b.dataset.d; render(); }
